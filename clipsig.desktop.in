@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Clip to Signal
+GenericName=Game clip sender
+Comment=Trim your latest clip and make it ready for Signal at its best quality
+Exec=@BIN@
+Icon=clipsig
+Terminal=false
+Categories=AudioVideo;Video;
+Keywords=clip;replay;signal;slippi;video;
+StartupWMClass=clipsig
