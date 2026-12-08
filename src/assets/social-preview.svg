@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640">
+  <rect width="1280" height="640" fill="#16181d"/>
+  <g transform="translate(96 96) scale(3)"><rect x="2" y="2" width="60" height="60" rx="14" fill="#2c6bed"/><path d="M32 11c-12.2 0-22 8.6-22 19.5 0 6 3 11.3 7.8 14.9L15 54l10.2-5.3c2.2.6 4.5.8 6.8.8 12.2 0 22-8.6 22-19.5S44.2 11 32 11z" fill="#fff"/><path d="M27 21.5v18l14.5-9z" fill="#2c6bed"/></g>
+  <text x="96" y="392" font-family="Noto Sans" font-weight="700" font-size="96" fill="#ffffff">clipsig</text>
+  <text x="98" y="462" font-family="Noto Sans" font-size="36" fill="#b9bec9">Trim a game clip and send it to Signal</text>
+  <text x="98" y="508" font-family="Noto Sans" font-size="36" fill="#b9bec9">at the best quality Signal sends</text>
+  <g transform="translate(96 576)">
+    <rect x="0" y="0" width="1088" height="10" rx="5" fill="#3a3f4b"/>
+    <rect x="610" y="-8" width="300" height="26" fill="#2c6bed" fill-opacity="0.45"/>
+    <path d="M604 -18h14v4h-8v38h8v4h-14z" fill="#5b8ff5"/>
+    <path d="M916 -18h-14v4h8v38h-8v4h14z" fill="#5b8ff5"/>
+    <rect x="779" y="-22" width="3" height="54" fill="#ffffff"/>
+    <path d="M772 -30h17l-8.5 10z" fill="#ffffff"/>
+  </g>
+</svg>

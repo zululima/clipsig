@@ -6,6 +6,6 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 find_package(Qt6 REQUIRED COMPONENTS Widgets Multimedia MultimediaWidgets)
 
-add_executable(clipsig src/main.cpp)
+add_executable(clipsig main.cpp)
 target_link_libraries(clipsig PRIVATE Qt6::Widgets Qt6::Multimedia Qt6::MultimediaWidgets)
 target_compile_options(clipsig PRIVATE -Wall -Wextra)

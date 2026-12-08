@@ -4,7 +4,6 @@
 #include <QClipboard>
 #include <QCryptographicHash>
 #include <QDir>
-#include <QDrag>
 #include <QFileInfo>
 #include <QFileSystemWatcher>
 #include <QHBoxLayout>
@@ -12,26 +11,27 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
+#include <QLineEdit>
 #include <QListWidget>
 #include <QLocale>
 #include <QMediaPlayer>
 #include <QMimeData>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPainterPath>
 #include <QProcess>
 #include <QProgressBar>
-#include <QProxyStyle>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QShortcut>
-#include <QSlider>
 #include <QSplitter>
 #include <QStandardPaths>
-#include <QStyleOptionSlider>
 #include <QTextStream>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QVideoWidget>
 #include <algorithm>
+#include <functional>
 
 namespace {
 
@@ -43,6 +43,7 @@ namespace {
 constexpr int kShortSide = 720;
 constexpr qint64 kHighMaxMs = 6 * 60 * 1000;
 constexpr qint64 kMaxMs = 15 * 60 * 1000;
+constexpr qint64 kMinClipMs = 500;
 
 const QLocale kEnglish(QLocale::English);
 
@@ -73,6 +74,11 @@ QString whenText(const QDateTime &t) {
         : d == today.addDays(-1) ? "Yesterday"
         : kEnglish.toString(d, "ddd d MMM");
     return day + " " + t.toString("HH:mm");
+}
+
+QString homeShort(const QString &path) {
+    const QString home = QDir::homePath();
+    return path.startsWith(home + "/") ? "~" + path.mid(home.size()) : path;
 }
 
 QStringList clipDirs() {
@@ -149,84 +155,146 @@ QMimeData *fileMime(const QString &path) {
     return m;
 }
 
-class JumpStyle : public QProxyStyle {
+// The clip's timeline: a playhead, and start and end handles that are dragged to trim.
+class Timeline : public QWidget {
 public:
-    int styleHint(StyleHint hint, const QStyleOption *opt, const QWidget *w, QStyleHintReturn *ret) const override {
-        if (hint == SH_Slider_AbsoluteSetButtons) return Qt::LeftButton;
-        return QProxyStyle::styleHint(hint, opt, w, ret);
-    }
-};
+    std::function<void(qint64)> onSeek;
+    std::function<void(qint64)> onStart;
+    std::function<void(qint64)> onEnd;
 
-class RangeSlider : public QSlider {
-public:
-    RangeSlider() : QSlider(Qt::Horizontal) {
-        auto *style = new JumpStyle;
-        style->setParent(this);
-        setStyle(style);
-        setMinimumHeight(30);
+    Timeline() {
+        setMouseTracking(true);
+        setMinimumHeight(54);
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     }
-    void setMarks(qint64 in, qint64 out) {
+    void setDuration(qint64 d) { duration_ = d; update(); }
+    void setPosition(qint64 p) {
+        if (drag_ == Drag::None) position_ = p;
+        update();
+    }
+    void setRange(qint64 in, qint64 out) {
         in_ = in;
         out_ = out;
         update();
     }
+    qreal handleX(bool start) const { return xOf(start ? in_ : out_); }
 
 protected:
-    void paintEvent(QPaintEvent *e) override {
-        QSlider::paintEvent(e);
-        if (maximum() <= minimum() || out_ <= in_) return;
-        QStyleOptionSlider opt;
-        initStyleOption(&opt);
-        const QRect groove = style()->subControlRect(QStyle::CC_Slider, &opt, QStyle::SC_SliderGroove, this);
-        const QRect handle = style()->subControlRect(QStyle::CC_Slider, &opt, QStyle::SC_SliderHandle, this);
-        const int span = groove.width() - handle.width();
-        auto x = [&](qint64 v) {
-            return groove.x() + handle.width() / 2 + QStyle::sliderPositionFromValue(minimum(), maximum(), int(v), span);
-        };
+    void paintEvent(QPaintEvent *) override {
         QPainter p(this);
-        p.fillRect(QRect(QPoint(x(in_), height() - 6), QPoint(x(out_), height() - 2)), palette().color(QPalette::Highlight));
+        p.setRenderHint(QPainter::Antialiasing);
+        const QRectF track = trackRect();
+        const QPalette pal = palette();
+        p.setPen(Qt::NoPen);
+        p.setBrush(pal.color(QPalette::Mid));
+        p.drawRoundedRect(track, 4, 4);
+        if (duration_ <= 0) return;
+
+        const qreal xi = xOf(in_), xo = xOf(out_);
+        QColor band = pal.color(QPalette::Highlight);
+        band.setAlpha(110);
+        p.setBrush(band);
+        p.drawRect(QRectF(QPointF(xi, track.top() - 6), QPointF(xo, track.bottom() + 6)));
+
+        drawHandle(p, xi, true);
+        drawHandle(p, xo, false);
+
+        const qreal xp = xOf(position_);
+        p.setPen(QPen(pal.color(QPalette::WindowText), 2));
+        p.drawLine(QPointF(xp, track.top() - 12), QPointF(xp, track.bottom() + 12));
+        p.setPen(Qt::NoPen);
+        p.setBrush(pal.color(QPalette::WindowText));
+        QPainterPath tri;
+        tri.moveTo(xp - 6, track.top() - 18);
+        tri.lineTo(xp + 6, track.top() - 18);
+        tri.lineTo(xp, track.top() - 10);
+        tri.closeSubpath();
+        p.drawPath(tri);
     }
 
-private:
-    qint64 in_ = 0;
-    qint64 out_ = 0;
-};
-
-class FileChip : public QLabel {
-public:
-    FileChip() {
-        setCursor(Qt::OpenHandCursor);
-        setFrameShape(QFrame::StyledPanel);
-        setMargin(8);
-        hide();
+    void mousePressEvent(QMouseEvent *e) override {
+        if (e->button() != Qt::LeftButton || duration_ <= 0) return;
+        const qreal x = e->position().x();
+        drag_ = hit(x);
+        moveTo(x);
     }
-    void setFile(const QString &path) {
-        path_ = path;
-        const QFileInfo fi(path);
-        setText(QString("<b>%1</b><br>%2, drag me into a Signal chat").arg(fi.fileName().toHtmlEscaped(), sizeText(fi.size())));
-        show();
-    }
-
-protected:
-    void mousePressEvent(QMouseEvent *e) override { start_ = e->position().toPoint(); }
     void mouseMoveEvent(QMouseEvent *e) override {
-        if (path_.isEmpty() || !(e->buttons() & Qt::LeftButton)) return;
-        if ((e->position().toPoint() - start_).manhattanLength() < QApplication::startDragDistance()) return;
-        auto *drag = new QDrag(this);
-        drag->setMimeData(fileMime(path_));
-        drag->exec(Qt::CopyAction);
+        const qreal x = e->position().x();
+        if (drag_ != Drag::None) {
+            moveTo(x);
+        } else {
+            setCursor(hit(x) == Drag::Playhead ? Qt::ArrowCursor : Qt::SizeHorCursor);
+        }
     }
+    void mouseReleaseEvent(QMouseEvent *) override { drag_ = Drag::None; }
 
 private:
-    QString path_;
-    QPoint start_;
+    enum class Drag { None, Playhead, Start, End };
+
+    QRectF trackRect() const { return QRectF(14, height() / 2.0 - 4, width() - 28, 8); }
+    qreal xOf(qint64 ms) const {
+        const QRectF t = trackRect();
+        return t.left() + t.width() * (duration_ > 0 ? qreal(ms) / duration_ : 0);
+    }
+    qint64 msOf(qreal x) const {
+        const QRectF t = trackRect();
+        return std::clamp<qint64>(qRound64((x - t.left()) / t.width() * duration_), 0, duration_);
+    }
+
+    Drag hit(qreal x) const {
+        const qreal di = std::abs(x - xOf(in_)), dout = std::abs(x - xOf(out_));
+        if (std::min(di, dout) > 10) return Drag::Playhead;
+        if (di == dout) return x < xOf(in_) ? Drag::Start : Drag::End;
+        return di < dout ? Drag::Start : Drag::End;
+    }
+
+    void moveTo(qreal x) {
+        const qint64 ms = msOf(x);
+        switch (drag_) {
+        case Drag::Playhead:
+            position_ = ms;
+            if (onSeek) onSeek(ms);
+            break;
+        case Drag::Start:
+            if (onStart) onStart(std::min(ms, out_ - kMinClipMs));
+            break;
+        case Drag::End:
+            if (onEnd) onEnd(std::max(ms, in_ + kMinClipMs));
+            break;
+        case Drag::None:
+            break;
+        }
+        update();
+    }
+
+    void drawHandle(QPainter &p, qreal x, bool start) {
+        const QRectF t = trackRect();
+        const QColor c = palette().color(QPalette::Highlight).darker(drag_ == (start ? Drag::Start : Drag::End) ? 140 : 115);
+        p.setPen(Qt::NoPen);
+        p.setBrush(c);
+        const qreal top = t.top() - 16, bottom = t.bottom() + 16, w = 6, lip = 8;
+        QPainterPath b;
+        if (start) {
+            b.addRect(QRectF(x - w, top, w, bottom - top));
+            b.addRect(QRectF(x - w, top, w + lip, 4));
+            b.addRect(QRectF(x - w, bottom - 4, w + lip, 4));
+        } else {
+            b.addRect(QRectF(x, top, w, bottom - top));
+            b.addRect(QRectF(x - lip, top, w + lip, 4));
+            b.addRect(QRectF(x - lip, bottom - 4, w + lip, 4));
+        }
+        p.drawPath(b.simplified());
+    }
+
+    qint64 duration_ = 0, position_ = 0, in_ = 0, out_ = 0;
+    Drag drag_ = Drag::None;
 };
 
 class MainWindow : public QWidget {
 public:
     MainWindow() {
         setWindowTitle("Clip to Signal");
-        resize(1320, 780);
+        resize(1320, 800);
         selftestDir_ = qEnvironmentVariable("CLIPSIG_SELFTEST");
         outDir_ = selftestDir_.isEmpty()
             ? QDir(QStandardPaths::writableLocation(QStandardPaths::DownloadLocation)).filePath("clipsig")
@@ -237,7 +305,7 @@ public:
         list_ = new QListWidget;
         list_->setIconSize(QSize(160, 90));
         list_->setSpacing(2);
-        list_->setMinimumWidth(330);
+        list_->setMinimumWidth(300);
         auto *refresh = new QPushButton(QIcon::fromTheme("view-refresh"), "Refresh");
         auto *left = new QWidget;
         auto *leftBox = new QVBoxLayout(left);
@@ -256,29 +324,30 @@ public:
 
         playBtn_ = new QPushButton(QIcon::fromTheme("media-playback-start"), "");
         playBtn_->setToolTip("Play or pause (Space)");
-        slider_ = new RangeSlider;
+        timeline_ = new Timeline;
         timeLbl_ = new QLabel("0:00 / 0:00");
         auto *transport = new QHBoxLayout;
         transport->addWidget(playBtn_);
-        transport->addWidget(slider_, 1);
+        transport->addWidget(timeline_, 1);
         transport->addWidget(timeLbl_);
 
-        inBtn_ = new QPushButton("Start here (I)");
-        outBtn_ = new QPushButton("End here (O)");
+        rangeLbl_ = new QLabel;
         wholeBtn_ = new QPushButton("Whole clip");
-        inLbl_ = new QLabel;
-        outLbl_ = new QLabel;
-        auto *marks = new QHBoxLayout;
-        marks->addWidget(inBtn_);
-        marks->addWidget(inLbl_);
-        marks->addSpacing(16);
-        marks->addWidget(outBtn_);
-        marks->addWidget(outLbl_);
-        marks->addStretch(1);
-        marks->addWidget(wholeBtn_);
+        auto *rangeRow = new QHBoxLayout;
+        rangeRow->addWidget(rangeLbl_);
+        rangeRow->addStretch(1);
+        rangeRow->addWidget(wholeBtn_);
 
         infoLbl_ = new QLabel;
         infoLbl_->setWordWrap(true);
+
+        nameEdit_ = new QLineEdit;
+        nameEdit_->setClearButtonEnabled(true);
+        auto *nameRow = new QHBoxLayout;
+        nameRow->addWidget(new QLabel("Name"));
+        nameRow->addWidget(nameEdit_, 1);
+        nameRow->addWidget(new QLabel(".mp4"));
+
         micBox_ = new QCheckBox("Include my mic (the clip's second audio track)");
         micBox_->setChecked(true);
         makeBtn_ = new QPushButton(QIcon::fromTheme("document-send"), "Make for Signal");
@@ -295,19 +364,18 @@ public:
         statusLbl_ = new QLabel;
         statusLbl_->setWordWrap(true);
         statusLbl_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-        chip_ = new FileChip;
 
         auto *right = new QWidget;
         auto *rightBox = new QVBoxLayout(right);
         rightBox->setContentsMargins(0, 0, 0, 0);
         rightBox->addWidget(video_, 1);
         rightBox->addLayout(transport);
-        rightBox->addLayout(marks);
+        rightBox->addLayout(rangeRow);
         rightBox->addWidget(infoLbl_);
+        rightBox->addLayout(nameRow);
         rightBox->addLayout(makeRow);
         rightBox->addWidget(progress_);
         rightBox->addWidget(statusLbl_);
-        rightBox->addWidget(chip_);
 
         auto *split = new QSplitter;
         split->addWidget(left);
@@ -316,15 +384,34 @@ public:
         auto *box = new QVBoxLayout(this);
         box->addWidget(split);
 
-        for (QPushButton *b : {playBtn_, inBtn_, outBtn_, wholeBtn_, refresh}) b->setFocusPolicy(Qt::NoFocus);
+        for (QPushButton *b : {playBtn_, wholeBtn_, refresh}) b->setFocusPolicy(Qt::NoFocus);
+
+        scrubTimer_ = new QTimer(this);
+        scrubTimer_->setSingleShot(true);
+        scrubTimer_->setInterval(40);
+        connect(scrubTimer_, &QTimer::timeout, this, [this] {
+            if (scrubTo_ >= 0) player_->setPosition(std::exchange(scrubTo_, -1));
+        });
+
+        timeline_->onSeek = [this](qint64 ms) { scrub(ms, false); };
+        timeline_->onStart = [this](qint64 ms) {
+            in_ = ms;
+            defaultTrim_ = false;
+            updateInfo();
+            scrub(ms, true);
+        };
+        timeline_->onEnd = [this](qint64 ms) {
+            out_ = ms;
+            defaultTrim_ = false;
+            updateInfo();
+            scrub(ms, true);
+        };
 
         connect(list_, &QListWidget::currentRowChanged, this, [this](int row) { selectRow(row); });
         connect(refresh, &QPushButton::clicked, this, [this] { reload(); });
         connect(playBtn_, &QPushButton::clicked, this, [this] { togglePlay(); });
-        connect(slider_, &QSlider::sliderMoved, player_, &QMediaPlayer::setPosition);
-        connect(slider_, &QSlider::sliderPressed, this, [this] { player_->setPosition(slider_->value()); });
         connect(player_, &QMediaPlayer::positionChanged, this, [this](qint64 pos) {
-            if (!slider_->isSliderDown()) slider_->setValue(int(pos));
+            timeline_->setPosition(pos);
             timeLbl_->setText(fmtTime(pos) + " / " + fmtTime(probe_.durationMs));
         });
         connect(player_, &QMediaPlayer::playbackStateChanged, this, [this](QMediaPlayer::PlaybackState s) {
@@ -337,8 +424,6 @@ public:
                 player_->setPosition(seek);
             }
         });
-        connect(inBtn_, &QPushButton::clicked, this, [this] { setIn(player_->position()); });
-        connect(outBtn_, &QPushButton::clicked, this, [this] { setOut(player_->position()); });
         connect(wholeBtn_, &QPushButton::clicked, this, [this] {
             in_ = 0;
             out_ = probe_.durationMs;
@@ -348,13 +433,14 @@ public:
         connect(makeBtn_, &QPushButton::clicked, this, [this] {
             if (ff_) cancel(); else make(true);
         });
+        connect(nameEdit_, &QLineEdit::returnPressed, makeBtn_, &QPushButton::click);
 
         auto key = [this](QKeySequence seq, auto fn) {
-            connect(new QShortcut(seq, this), &QShortcut::activated, this, fn);
+            auto *s = new QShortcut(seq, this);
+            connect(s, &QShortcut::activated, this, fn);
+            return s;
         };
         key(Qt::Key_Space, [this] { togglePlay(); });
-        key(Qt::Key_I, [this] { setIn(player_->position()); });
-        key(Qt::Key_O, [this] { setOut(player_->position()); });
         key(Qt::Key_Left, [this] { seekBy(-5000); });
         key(Qt::Key_Right, [this] { seekBy(5000); });
         key(Qt::SHIFT | Qt::Key_Left, [this] { seekBy(-1000); });
@@ -445,8 +531,8 @@ private:
         if (row < 0 || row >= clips_.size() || ff_) return;
         current_ = clips_[row];
         probe_ = probe(current_.path);
-        chip_->hide();
         statusLbl_->clear();
+        nameEdit_->clear();
         if (probe_.durationMs <= 0) {
             infoLbl_->setText("Could not read this clip.");
             makeBtn_->setEnabled(false);
@@ -458,20 +544,57 @@ private:
         in_ = out_ > kHighMaxMs ? out_ - kHighMaxMs : 0;
         defaultTrim_ = in_ > 0;
         micBox_->setVisible(probe_.audioTracks >= 2);
-        slider_->setRange(0, int(probe_.durationMs));
+        timeline_->setDuration(probe_.durationMs);
+        timeline_->setPosition(in_);
         pendingSeek_ = in_;
         player_->setSource(QUrl::fromLocalFile(current_.path));
         updateInfo();
         if (!selftestDir_.isEmpty() && !selftestStarted_) {
             selftestStarted_ = true;
-            QTimer::singleShot(1500, this, [this] {
+            audio_->setMuted(true);
+            QTimer::singleShot(1500, this, [this] { selftestDrag(true); });
+        }
+    }
+
+    void selftestDrag(bool start) {
+        player_->play();
+        QTimer::singleShot(800, this, [this, start] {
+            const bool wasPlaying = player_->playbackState() == QMediaPlayer::PlayingState;
+            const qint64 before = start ? in_ : out_;
+            const QPointF at(timeline_->handleX(start), timeline_->height() / 2.0);
+            const QPointF to = at + QPointF(start ? 60 : -40, 0);
+            auto send = [this](QEvent::Type type, QPointF pos, Qt::MouseButtons buttons) {
+                QMouseEvent e(type, pos, timeline_->mapToGlobal(pos), Qt::LeftButton, buttons, Qt::NoModifier);
+                QCoreApplication::sendEvent(timeline_, &e);
+            };
+            send(QEvent::MouseButtonPress, at, Qt::LeftButton);
+            send(QEvent::MouseMove, to, Qt::LeftButton);
+            send(QEvent::MouseButtonRelease, to, Qt::NoButton);
+            QTimer::singleShot(300, this, [this, start, before, wasPlaying] {
+                QTextStream(stdout) << (start ? "start" : "end") << " handle " << fmtTime(before, true) << " -> "
+                                    << fmtTime(start ? in_ : out_, true) << ", playing before " << wasPlaying
+                                    << ", playing after " << (player_->playbackState() == QMediaPlayer::PlayingState)
+                                    << ", playhead " << fmtTime(player_->position(), true) << "\n";
+                if (start) {
+                    selftestDrag(false);
+                    return;
+                }
                 in_ = std::max<qint64>(0, probe_.durationMs - 5000);
                 out_ = probe_.durationMs;
                 defaultTrim_ = false;
+                nameEdit_->setText(qEnvironmentVariable("CLIPSIG_SELFTEST_NAME"));
                 updateInfo();
                 make(true);
             });
-        }
+        });
+    }
+
+    void scrub(qint64 ms, bool pause) {
+        if (pause && player_->playbackState() == QMediaPlayer::PlayingState) player_->pause();
+        timeline_->setPosition(ms);
+        timeLbl_->setText(fmtTime(ms) + " / " + fmtTime(probe_.durationMs));
+        scrubTo_ = ms;
+        if (!scrubTimer_->isActive()) scrubTimer_->start();
     }
 
     void togglePlay() {
@@ -482,24 +605,24 @@ private:
         player_->setPosition(std::clamp<qint64>(player_->position() + ms, 0, probe_.durationMs));
     }
 
-    void setIn(qint64 ms) {
-        in_ = ms;
-        if (out_ <= in_) out_ = probe_.durationMs;
-        defaultTrim_ = false;
-        updateInfo();
+    QString defaultName() const {
+        return QString("clip-%1-%2-to-%3")
+            .arg(kEnglish.toString(current_.time, "d-MMM-HH-mm").toLower(), fileTag(in_), fileTag(out_));
     }
 
-    void setOut(qint64 ms) {
-        out_ = ms;
-        if (in_ >= out_) in_ = 0;
-        defaultTrim_ = false;
-        updateInfo();
+    QString chosenName() const {
+        QString n = nameEdit_->text().trimmed();
+        n.replace(QRegularExpression("[/\\x00-\\x1f]"), "-");
+        n.remove(QRegularExpression("\\.mp4$", QRegularExpression::CaseInsensitiveOption));
+        while (n.startsWith('.')) n.remove(0, 1);
+        return n.isEmpty() ? defaultName() : n;
     }
 
     void updateInfo() {
-        inLbl_->setText("<b>" + fmtTime(in_, true) + "</b>");
-        outLbl_->setText("<b>" + fmtTime(out_, true) + "</b>");
-        slider_->setMarks(in_, out_);
+        rangeLbl_->setText(QString("Start <b>%1</b> &nbsp; End <b>%2</b> &nbsp; Drag the handles on the timeline to trim.")
+                               .arg(fmtTime(in_, true), fmtTime(out_, true)));
+        timeline_->setRange(in_, out_);
+        nameEdit_->setPlaceholderText(defaultName());
         const qint64 len = out_ - in_;
         const int side = std::min({probe_.width, probe_.height, kShortSide});
         QString t;
@@ -509,10 +632,10 @@ private:
             ok = false;
         } else if (len <= kHighMaxMs) {
             t = QString("%1 selected. Signal sends it at %2p, the most it sends.").arg(fmtTime(len)).arg(side);
-            if (defaultTrim_) t += " The clip is longer than 6:00, so this is its last 6:00; Start here and End here change that.";
+            if (defaultTrim_) t += " The clip is longer than 6:00, so this is its last 6:00.";
         } else if (len <= kMaxMs) {
             t = QString("<span style='color:#d97a00'>%1 selected. Over 6:00, so Signal drops it to 480p. "
-                        "Set Start and End within 6:00 for %2p.</span>").arg(fmtTime(len)).arg(side);
+                        "Trim it to 6:00 or less for %2p.</span>").arg(fmtTime(len)).arg(side);
         } else {
             t = QString("<span style='color:#da4453'>%1 selected. Signal refuses videos over 15:00.</span>").arg(fmtTime(len));
             ok = false;
@@ -523,9 +646,7 @@ private:
 
     void make(bool nvenc) {
         QDir().mkpath(outDir_);
-        const QString name = QString("clip-%1-%2-to-%3.mp4")
-                                 .arg(kEnglish.toString(current_.time, "d-MMM-HH-mm").toLower(), fileTag(in_), fileTag(out_));
-        outPath_ = QDir(outDir_).filePath(name);
+        outPath_ = QDir(outDir_).filePath(chosenName() + ".mp4");
         partPath_ = outPath_ + ".part";
         nvenc_ = nvenc;
 
@@ -551,6 +672,7 @@ private:
         if (probe_.audioTracks >= 1) a << "-c:a" << "aac" << "-b:a" << "192k" << "-ac" << "2";
         a << "-movflags" << "+faststart" << "-f" << "mp4" << partPath_;
 
+        player_->pause();
         ff_ = new QProcess(this);
         connect(ff_, &QProcess::readyReadStandardOutput, this, [this] {
             while (ff_ && ff_->canReadLine()) {
@@ -598,11 +720,11 @@ private:
         QFile::rename(partPath_, outPath_);
         const Probe out = probe(outPath_);
         QGuiApplication::clipboard()->setMimeData(fileMime(outPath_));
-        chip_->setFile(outPath_);
-        statusLbl_->setText(QString("Ready: %1x%2, %3, %4, in %5. It is on the clipboard: open a Signal chat and press Ctrl+V, "
-                                    "or drag the file below into it.")
-                                .arg(out.width).arg(out.height).arg(fmtTime(out.durationMs, true),
-                                     sizeText(QFileInfo(outPath_).size()), outDir_));
+        statusLbl_->setText(QString("Saved %1 (%2x%3, %4, %5). It is on the clipboard: "
+                                    "open a Signal chat and press Ctrl+V.")
+                                .arg(homeShort(outPath_).toHtmlEscaped())
+                                .arg(out.width).arg(out.height)
+                                .arg(fmtTime(out.durationMs, true), sizeText(QFileInfo(outPath_).size())));
         if (selftestDir_.isEmpty()) QProcess::startDetached("signal-desktop", {});
         selftestExit(0);
     }
@@ -611,10 +733,9 @@ private:
         progress_->setVisible(busy);
         progress_->setValue(0);
         list_->setEnabled(!busy);
-        for (QWidget *w : std::initializer_list<QWidget *>{inBtn_, outBtn_, wholeBtn_, micBox_}) w->setEnabled(!busy);
+        for (QWidget *w : std::initializer_list<QWidget *>{timeline_, wholeBtn_, micBox_, nameEdit_}) w->setEnabled(!busy);
         makeBtn_->setText(busy ? "Cancel" : "Make for Signal");
         makeBtn_->setIcon(QIcon::fromTheme(busy ? "process-stop" : "document-send"));
-        if (busy) chip_->hide();
         updateInfo();
     }
 
@@ -630,17 +751,17 @@ private:
     }
 
     QListWidget *list_;
-    RangeSlider *slider_;
+    Timeline *timeline_;
     QVideoWidget *video_;
     QAudioOutput *audio_;
     QMediaPlayer *player_;
-    QPushButton *playBtn_, *inBtn_, *outBtn_, *wholeBtn_, *makeBtn_;
-    QLabel *timeLbl_, *inLbl_, *outLbl_, *infoLbl_, *statusLbl_;
+    QPushButton *playBtn_, *wholeBtn_, *makeBtn_;
+    QLabel *timeLbl_, *rangeLbl_, *infoLbl_, *statusLbl_;
+    QLineEdit *nameEdit_;
     QCheckBox *micBox_;
     QProgressBar *progress_;
-    FileChip *chip_;
     QFileSystemWatcher *watcher_;
-    QTimer *reloadTimer_;
+    QTimer *reloadTimer_, *scrubTimer_;
     QProcess *ff_ = nullptr;
 
     QList<Clip> clips_;
@@ -650,7 +771,7 @@ private:
     int gen_ = 0;
     Clip current_;
     Probe probe_;
-    qint64 in_ = 0, out_ = 0, pendingSeek_ = -1;
+    qint64 in_ = 0, out_ = 0, pendingSeek_ = -1, scrubTo_ = -1;
     bool defaultTrim_ = false, nvenc_ = true, cancelled_ = false, selftestStarted_ = false;
     QString outDir_, cacheDir_, outPath_, partPath_, selftestDir_;
 };
