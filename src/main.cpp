@@ -2,6 +2,7 @@
 #include <QAudioOutput>
 #include <QCheckBox>
 #include <QClipboard>
+#include <QComboBox>
 #include <QDir>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -310,7 +311,16 @@ public:
         reset();
     }
     void reset() {
+        ratio_ = {};
         crop_ = QRect(QPoint(0, 0), picture_);
+        update();
+    }
+    // Crops to the largest centred area of this ratio and holds the ratio while dragging. An empty
+    // ratio keeps the crop and lets it take any shape.
+    void setRatio(QSize ratio) {
+        ratio_ = ratio;
+        if (ratio_.isEmpty() || picture_.isEmpty()) return;
+        fitRatio(QRect(QPoint(0, 0), picture_), {}, picture_.width());
         update();
     }
     QSize picture() const { return picture_; }
@@ -397,10 +407,43 @@ private:
     }
 
     // H.264 in yuv420p takes even sizes only, so the crop moves in steps of 2 px.
-    void dragBy(QPointF d) {
-        auto even = [](qreal v) { return 2 * qRound(v / 2); };
+    static int even(qreal v) { return 2 * qRound(v / 2); }
+
+    // The edges opposite the dragged ones stay put; with none dragged on an axis, its middle does.
+    void fitRatio(const QRect &from, Qt::Edges dragged, qreal width) {
+        const qreal k = qreal(ratio_.width()) / ratio_.height();
         const int w = picture_.width(), h = picture_.height();
-        const int minW = std::min(kMinCrop, w), minH = std::min(kMinCrop, h);
+        const int right = from.x() + from.width(), bottom = from.y() + from.height();
+        const int roomX = dragged & Qt::LeftEdge ? right : dragged & Qt::RightEdge ? w - from.x() : w;
+        const int roomY = dragged & Qt::TopEdge ? bottom : dragged & Qt::BottomEdge ? h - from.y() : h;
+        const qreal most = std::min<qreal>(roomX, roomY * k);
+        width = std::clamp(width, std::min(std::max<qreal>(kMinCrop, kMinCrop * k), most), most);
+        const int cw = std::min(even(width), roomX & ~1), ch = std::min(even(width / k), roomY & ~1);
+        const int x = dragged & Qt::LeftEdge ? right - cw
+            : dragged & Qt::RightEdge ? from.x()
+            : std::clamp(even(from.x() + (from.width() - cw) / 2.0), 0, w - cw);
+        const int y = dragged & Qt::TopEdge ? bottom - ch
+            : dragged & Qt::BottomEdge ? from.y()
+            : std::clamp(even(from.y() + (from.height() - ch) / 2.0), 0, h - ch);
+        crop_ = QRect(x, y, cw, ch);
+    }
+
+    void dragBy(QPointF d) {
+        if (edges_ && !ratio_.isEmpty()) {
+            qreal width = 0;
+            if (edges_ & (Qt::LeftEdge | Qt::RightEdge))
+                width = grabbed_.width() + (edges_ & Qt::LeftEdge ? -d.x() : d.x());
+            if (edges_ & (Qt::TopEdge | Qt::BottomEdge)) {
+                const qreal height = grabbed_.height() + (edges_ & Qt::TopEdge ? -d.y() : d.y());
+                width = std::max(width, height * ratio_.width() / ratio_.height());
+            }
+            fitRatio(grabbed_, edges_, width);
+            update();
+            if (onChange) onChange();
+            return;
+        }
+        const int w = picture_.width(), h = picture_.height();
+        const int minW = std::min(kMinCrop, grabbed_.width()), minH = std::min(kMinCrop, grabbed_.height());
         int l = grabbed_.x(), t = grabbed_.y(), r = l + grabbed_.width(), b = t + grabbed_.height();
         if (moving_) {
             l = std::clamp(even(l + d.x()), 0, w - grabbed_.width());
@@ -417,7 +460,7 @@ private:
         if (onChange) onChange();
     }
 
-    QSize picture_{0, 0};
+    QSize picture_{0, 0}, ratio_;
     QRect crop_, grabbed_;
     QPointF grabbedAt_;
     Qt::Edges edges_;
@@ -485,10 +528,18 @@ public:
         rangeRow->addWidget(wholeBtn_);
 
         cropLbl_ = new QLabel;
+        shapeBox_ = new QComboBox;
+        shapeBox_->setToolTip("Crop to an aspect ratio and keep it while dragging");
+        shapeBox_->addItem("Any shape", QSize());
+        for (const QSize s : {QSize(16, 9), QSize(9, 16), QSize(1, 1), QSize(4, 5), QSize(4, 3), QSize(21, 9)})
+            shapeBox_->addItem(QString("%1:%2").arg(s.width()).arg(s.height()), s);
+        // As Slippi's Dolphin offers it: "Force 73:60 (Melee)".
+        shapeBox_->addItem("Melee (73:60)", QSize(73, 60));
         wholePictureBtn_ = new QPushButton("Whole picture");
         auto *cropRow = new QHBoxLayout;
         cropRow->addWidget(cropLbl_);
         cropRow->addStretch(1);
+        cropRow->addWidget(shapeBox_);
         cropRow->addWidget(wholePictureBtn_);
 
         infoLbl_ = new QLabel;
@@ -531,6 +582,7 @@ public:
         box->addWidget(statusLbl_);
 
         for (QPushButton *b : {openBtn, newestBtn_, playBtn_, wholeBtn_, wholePictureBtn_}) b->setFocusPolicy(Qt::NoFocus);
+        shapeBox_->setFocusPolicy(Qt::NoFocus);
         crop_->setFocus();
 
         scrubTimer_ = new QTimer(this);
@@ -558,8 +610,13 @@ public:
 
         connect(openBtn, &QPushButton::clicked, this, [this] { chooseClip(); });
         connect(newestBtn_, &QPushButton::clicked, this, [this] { openClip(newestClip()); });
+        connect(shapeBox_, &QComboBox::activated, this, [this] {
+            crop_->setRatio(shapeBox_->currentData().toSize());
+            updateInfo();
+        });
         connect(wholePictureBtn_, &QPushButton::clicked, this, [this] {
             crop_->reset();
+            shapeBox_->setCurrentIndex(0);
             updateInfo();
         });
         connect(playBtn_, &QPushButton::clicked, this, [this] { togglePlay(); });
@@ -642,6 +699,7 @@ private:
         defaultTrim_ = in_ > 0;
         micBox_->setVisible(probe_.audioTracks >= 2);
         crop_->setPicture({probe_.width, probe_.height});
+        shapeBox_->setCurrentIndex(0);
         timeline_->setDuration(probe_.durationMs);
         timeline_->setPosition(in_);
         timeLbl_->setText(fmtTime(in_) + " / " + fmtTime(probe_.durationMs));
@@ -673,8 +731,14 @@ private:
 
     void selftestCrop() {
         QTextStream out(stdout);
+        for (int i = 0; i < shapeBox_->count(); i++) {
+            shapeBox_->setCurrentIndex(i);
+            emit shapeBox_->activated(i);
+            out << shapeBox_->currentText() << " " << cropText() << ", ";
+        }
+        wholePictureBtn_->click();
         const QRectF f = crop_->frame();
-        out << "crop " << cropText();
+        out << "whole picture " << cropText();
         sendDrag(crop_, QPointF(f.left() + 3, f.center().y()), QPointF(f.width() / 4, 0));
         out << ", left edge dragged " << cropText();
         sendDrag(crop_, f.bottomRight() - QPointF(3, 3), QPointF(-f.width() / 8, -f.height() / 5));
@@ -749,6 +813,7 @@ private:
             ? QString("Cropped to <b>%1x%2</b> of %3x%4 &nbsp; Drag inside the frame to move it.")
                   .arg(crop.width()).arg(crop.height()).arg(picture.width()).arg(picture.height())
             : QString("Picture <b>%1x%2</b> &nbsp; Drag its edges or corners to crop.").arg(picture.width()).arg(picture.height()));
+        shapeBox_->setEnabled(!picture.isEmpty() && !ff_);
         wholePictureBtn_->setEnabled(crop_->cropped() && !ff_);
         timeline_->setRange(in_, out_);
         nameEdit_->setPlaceholderText(defaultName());
@@ -891,6 +956,7 @@ private:
     QPushButton *newestBtn_, *playBtn_, *wholeBtn_, *wholePictureBtn_, *makeBtn_;
     QLabel *clipLbl_, *timeLbl_, *rangeLbl_, *cropLbl_, *infoLbl_, *statusLbl_;
     QLineEdit *nameEdit_;
+    QComboBox *shapeBox_;
     QCheckBox *micBox_;
     QProgressBar *progress_;
     QFileSystemWatcher *watcher_;

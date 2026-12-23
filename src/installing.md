@@ -50,10 +50,10 @@ outside the files above.
 ## Checking it
 
 With `CLIPSIG_SELFTEST` set to a folder, clipsig starts on the newest clip,
-drags both timeline handles once, crops by an edge and a corner and moves the
-crop, makes the clip's last 5 seconds into that folder with the sound muted,
-saves the window as `window.png` there, prints what it did and exits with 0 on
-success. `CLIPSIG_SELFTEST_NAME` gives the name to type, and
+drags both timeline handles once, picks each aspect ratio, crops by an edge and
+a corner and moves the crop, makes the clip's last 5 seconds into that folder
+with the sound muted, saves the window as `window.png` there, prints what it did
+and exits with 0 on success. `CLIPSIG_SELFTEST_NAME` gives the name to type, and
 `QT_QPA_PLATFORM=offscreen` keeps the window off the screen, with the picture
 black in `window.png` where Qt finds no graphics card.
 
