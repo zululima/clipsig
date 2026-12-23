@@ -2,8 +2,8 @@
 #include <QAudioOutput>
 #include <QCheckBox>
 #include <QClipboard>
-#include <QCryptographicHash>
 #include <QDir>
+#include <QFileDialog>
 #include <QFileInfo>
 #include <QFileSystemWatcher>
 #include <QHBoxLayout>
@@ -12,7 +12,6 @@
 #include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
-#include <QListWidget>
 #include <QLocale>
 #include <QMediaPlayer>
 #include <QMimeData>
@@ -22,14 +21,14 @@
 #include <QProcess>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QQmlComponent>
+#include <QQuickWidget>
 #include <QRegularExpression>
 #include <QShortcut>
-#include <QSplitter>
 #include <QStandardPaths>
 #include <QTextStream>
 #include <QTimer>
 #include <QVBoxLayout>
-#include <QVideoWidget>
 #include <algorithm>
 #include <functional>
 
@@ -44,6 +43,9 @@ constexpr int kShortSide = 720;
 constexpr qint64 kHighMaxMs = 6 * 60 * 1000;
 constexpr qint64 kMaxMs = 15 * 60 * 1000;
 constexpr qint64 kMinClipMs = 500;
+constexpr int kMinCrop = 160;
+
+const QStringList kVideoGlobs{"*.mkv", "*.mp4", "*.webm", "*.mov", "*.flv"};
 
 const QLocale kEnglish(QLocale::English);
 
@@ -102,15 +104,16 @@ struct Clip {
     qint64 size = 0;
 };
 
-QList<Clip> findClips(int limit = 30) {
-    QList<Clip> clips;
+Clip clipAt(const QFileInfo &fi) { return {fi.absoluteFilePath(), fi.lastModified(), fi.size()}; }
+
+Clip newestClip() {
+    Clip newest;
     for (const QString &d : clipDirs()) {
-        const auto files = QDir(d).entryInfoList({"*.mkv", "*.mp4", "*.webm", "*.mov", "*.flv"}, QDir::Files);
-        for (const QFileInfo &fi : files) clips.append({fi.absoluteFilePath(), fi.lastModified(), fi.size()});
+        const auto files = QDir(d).entryInfoList(kVideoGlobs, QDir::Files);
+        for (const QFileInfo &fi : files)
+            if (newest.path.isEmpty() || fi.lastModified() > newest.time) newest = clipAt(fi);
     }
-    std::sort(clips.begin(), clips.end(), [](const Clip &a, const Clip &b) { return a.time > b.time; });
-    if (clips.size() > limit) clips.resize(limit);
-    return clips;
+    return newest;
 }
 
 struct Probe {
@@ -131,13 +134,15 @@ Probe parseProbe(const QByteArray &json) {
         } else if (so["codec_type"] == "video" && r.width == 0) {
             r.width = so["width"].toInt();
             r.height = so["height"].toInt();
+            for (const auto &d : so["side_data_list"].toArray())
+                if (d.toObject()["rotation"].toInt() % 180 != 0) std::swap(r.width, r.height);
         }
     }
     return r;
 }
 
 QStringList probeArgs(const QString &path) {
-    return {"-v", "error", "-show_entries", "format=duration:stream=codec_type,width,height", "-of", "json", path};
+    return {"-v", "error", "-show_entries", "format=duration:stream=codec_type,width,height:stream_side_data=rotation", "-of", "json", path};
 }
 
 Probe probe(const QString &path) {
@@ -164,6 +169,7 @@ public:
 
     Timeline() {
         setMouseTracking(true);
+        setFocusPolicy(Qt::ClickFocus);
         setMinimumHeight(54);
         setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     }
@@ -290,37 +296,177 @@ private:
     Drag drag_ = Drag::None;
 };
 
+// Lies over the picture: its edges and corners are dragged to crop, its inside to move the crop.
+class CropFrame : public QWidget {
+public:
+    std::function<void()> onChange;
+
+    CropFrame() {
+        setMouseTracking(true);
+        setFocusPolicy(Qt::ClickFocus);
+    }
+    void setPicture(QSize s) {
+        picture_ = s;
+        reset();
+    }
+    void reset() {
+        crop_ = QRect(QPoint(0, 0), picture_);
+        update();
+    }
+    QSize picture() const { return picture_; }
+    QRect crop() const { return crop_; }
+    bool cropped() const { return crop_.size() != picture_; }
+    QRectF frame() const { return QRectF(origin() + QPointF(crop_.topLeft()) * scale(), QSizeF(crop_.size()) * scale()); }
+
+protected:
+    void paintEvent(QPaintEvent *) override {
+        if (picture_.isEmpty()) return;
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        const QRectF f = frame();
+        const QColor c = palette().color(QPalette::Active, QPalette::Highlight);
+        if (cropped()) {
+            QPainterPath shade;
+            shade.addRect(QRectF(origin(), QSizeF(picture_) * scale()));
+            shade.addRect(f);
+            p.fillPath(shade, QColor(0, 0, 0, 170));
+            p.setPen(c);
+            p.drawRect(f);
+        }
+
+        const qreal len = 26, w = 5;
+        const QPointF mid = f.center() - QPointF(len, len) / 2;
+        QPainterPath b;
+        b.setFillRule(Qt::WindingFill);
+        for (const qreal x : {f.left(), mid.x(), f.right() - len}) {
+            b.addRect(QRectF(x, f.top(), len, w));
+            b.addRect(QRectF(x, f.bottom() - w, len, w));
+        }
+        for (const qreal y : {f.top(), mid.y(), f.bottom() - len}) {
+            b.addRect(QRectF(f.left(), y, w, len));
+            b.addRect(QRectF(f.right() - w, y, w, len));
+        }
+        p.setPen(QPen(QColor(0, 0, 0, 140), 1));
+        p.setBrush(c);
+        p.drawPath(b.simplified());
+    }
+
+    void mousePressEvent(QMouseEvent *e) override {
+        if (e->button() != Qt::LeftButton || picture_.isEmpty()) return;
+        grabbedAt_ = e->position();
+        grabbed_ = crop_;
+        edges_ = edgesAt(grabbedAt_);
+        moving_ = !edges_ && cropped() && frame().contains(grabbedAt_);
+    }
+    void mouseMoveEvent(QMouseEvent *e) override {
+        if (edges_ || moving_) dragBy((e->position() - grabbedAt_) / scale());
+        else setCursor(cursorAt(e->position()));
+    }
+    void mouseReleaseEvent(QMouseEvent *) override {
+        edges_ = {};
+        moving_ = false;
+    }
+
+private:
+    qreal scale() const { return std::min(qreal(width()) / picture_.width(), qreal(height()) / picture_.height()); }
+    QPointF origin() const {
+        const QSizeF s = QSizeF(picture_) * scale();
+        return QPointF(width() - s.width(), height() - s.height()) / 2;
+    }
+
+    Qt::Edges edgesAt(QPointF at) const {
+        const QRectF f = frame();
+        const qreal left = std::abs(at.x() - f.left()), right = std::abs(at.x() - f.right());
+        const qreal top = std::abs(at.y() - f.top()), bottom = std::abs(at.y() - f.bottom());
+        const qreal near = 12, corner = 28;
+        if (!f.adjusted(-near, -near, near, near).contains(at)) return {};
+        const bool onX = std::min(left, right) <= near, onY = std::min(top, bottom) <= near;
+        Qt::Edges e;
+        if (onX || (onY && std::min(left, right) <= corner)) e |= left < right ? Qt::LeftEdge : Qt::RightEdge;
+        if (onY || (onX && std::min(top, bottom) <= corner)) e |= top < bottom ? Qt::TopEdge : Qt::BottomEdge;
+        return e;
+    }
+
+    Qt::CursorShape cursorAt(QPointF at) const {
+        if (picture_.isEmpty()) return Qt::ArrowCursor;
+        const Qt::Edges e = edgesAt(at);
+        if (e == (Qt::LeftEdge | Qt::TopEdge) || e == (Qt::RightEdge | Qt::BottomEdge)) return Qt::SizeFDiagCursor;
+        if (e == (Qt::RightEdge | Qt::TopEdge) || e == (Qt::LeftEdge | Qt::BottomEdge)) return Qt::SizeBDiagCursor;
+        if (e) return e & (Qt::LeftEdge | Qt::RightEdge) ? Qt::SizeHorCursor : Qt::SizeVerCursor;
+        return cropped() && frame().contains(at) ? Qt::SizeAllCursor : Qt::ArrowCursor;
+    }
+
+    // H.264 in yuv420p takes even sizes only, so the crop moves in steps of 2 px.
+    void dragBy(QPointF d) {
+        auto even = [](qreal v) { return 2 * qRound(v / 2); };
+        const int w = picture_.width(), h = picture_.height();
+        const int minW = std::min(kMinCrop, w), minH = std::min(kMinCrop, h);
+        int l = grabbed_.x(), t = grabbed_.y(), r = l + grabbed_.width(), b = t + grabbed_.height();
+        if (moving_) {
+            l = std::clamp(even(l + d.x()), 0, w - grabbed_.width());
+            t = std::clamp(even(t + d.y()), 0, h - grabbed_.height());
+            r = l + grabbed_.width();
+            b = t + grabbed_.height();
+        }
+        if (edges_ & Qt::LeftEdge) l = std::clamp(even(l + d.x()), 0, r - minW);
+        if (edges_ & Qt::RightEdge) r = std::clamp(even(r + d.x()), l + minW, w);
+        if (edges_ & Qt::TopEdge) t = std::clamp(even(t + d.y()), 0, b - minH);
+        if (edges_ & Qt::BottomEdge) b = std::clamp(even(b + d.y()), t + minH, h);
+        crop_ = QRect(l, t, r - l, b - t);
+        update();
+        if (onChange) onChange();
+    }
+
+    QSize picture_{0, 0};
+    QRect crop_, grabbed_;
+    QPointF grabbedAt_;
+    Qt::Edges edges_;
+    bool moving_ = false;
+};
+
 class MainWindow : public QWidget {
 public:
     MainWindow() {
         setWindowTitle("Clip to Signal");
-        resize(1320, 800);
+        resize(1080, 820);
         selftestDir_ = qEnvironmentVariable("CLIPSIG_SELFTEST");
         outDir_ = selftestDir_.isEmpty()
             ? QDir(QStandardPaths::writableLocation(QStandardPaths::DownloadLocation)).filePath("clipsig")
             : selftestDir_;
-        cacheDir_ = QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + "/thumbs";
-        QDir().mkpath(cacheDir_);
 
-        list_ = new QListWidget;
-        list_->setIconSize(QSize(160, 90));
-        list_->setSpacing(2);
-        list_->setMinimumWidth(300);
-        auto *refresh = new QPushButton(QIcon::fromTheme("view-refresh"), "Refresh");
-        auto *left = new QWidget;
-        auto *leftBox = new QVBoxLayout(left);
-        leftBox->setContentsMargins(0, 0, 0, 0);
-        leftBox->addWidget(new QLabel("<b>Latest clips</b>"));
-        leftBox->addWidget(list_, 1);
-        leftBox->addWidget(refresh);
+        auto *openBtn = new QPushButton(QIcon::fromTheme("document-open"), "Open...");
+        openBtn->setToolTip("Open another video (Ctrl+O)");
+        newestBtn_ = new QPushButton("Newest clip");
+        clipLbl_ = new QLabel;
+        clipLbl_->setTextFormat(Qt::PlainText);
+        clipLbl_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        clipRow_ = new QWidget;
+        auto *clipRow = new QHBoxLayout(clipRow_);
+        clipRow->setContentsMargins(0, 0, 0, 0);
+        clipRow->addWidget(openBtn);
+        clipRow->addWidget(newestBtn_);
+        clipRow->addWidget(clipLbl_, 1);
 
-        video_ = new QVideoWidget;
-        video_->setMinimumSize(640, 360);
-        video_->setStyleSheet("background: black;");
+        // QVideoWidget draws in a native window that no widget can lie over, so the crop frame
+        // needs Qt Quick's video output.
+        auto *video = new QQuickWidget;
+        video->setMinimumSize(640, 360);
+        video->setResizeMode(QQuickWidget::SizeRootObjectToView);
+        video->setClearColor(Qt::black);
+        auto *component = new QQmlComponent(video->engine(), video);
+        component->setData("import QtMultimedia\nVideoOutput { endOfStreamPolicy: VideoOutput.KeepLastFrame }", {});
+        QObject *output = component->create();
+        if (!output) qFatal("Qt Quick's video output did not load: %s", qPrintable(component->errorString()));
+        video->setContent({}, component, output);
+        crop_ = new CropFrame;
+        auto *over = new QVBoxLayout(video);
+        over->setContentsMargins(0, 0, 0, 0);
+        over->addWidget(crop_);
+
         audio_ = new QAudioOutput(this);
         player_ = new QMediaPlayer(this);
         player_->setAudioOutput(audio_);
-        player_->setVideoOutput(video_);
+        player_->setVideoOutput(output);
 
         playBtn_ = new QPushButton(QIcon::fromTheme("media-playback-start"), "");
         playBtn_->setToolTip("Play or pause (Space)");
@@ -337,6 +483,13 @@ public:
         rangeRow->addWidget(rangeLbl_);
         rangeRow->addStretch(1);
         rangeRow->addWidget(wholeBtn_);
+
+        cropLbl_ = new QLabel;
+        wholePictureBtn_ = new QPushButton("Whole picture");
+        auto *cropRow = new QHBoxLayout;
+        cropRow->addWidget(cropLbl_);
+        cropRow->addStretch(1);
+        cropRow->addWidget(wholePictureBtn_);
 
         infoLbl_ = new QLabel;
         infoLbl_->setWordWrap(true);
@@ -365,26 +518,20 @@ public:
         statusLbl_->setWordWrap(true);
         statusLbl_->setTextInteractionFlags(Qt::TextSelectableByMouse);
 
-        auto *right = new QWidget;
-        auto *rightBox = new QVBoxLayout(right);
-        rightBox->setContentsMargins(0, 0, 0, 0);
-        rightBox->addWidget(video_, 1);
-        rightBox->addLayout(transport);
-        rightBox->addLayout(rangeRow);
-        rightBox->addWidget(infoLbl_);
-        rightBox->addLayout(nameRow);
-        rightBox->addLayout(makeRow);
-        rightBox->addWidget(progress_);
-        rightBox->addWidget(statusLbl_);
-
-        auto *split = new QSplitter;
-        split->addWidget(left);
-        split->addWidget(right);
-        split->setStretchFactor(1, 1);
         auto *box = new QVBoxLayout(this);
-        box->addWidget(split);
+        box->addWidget(clipRow_);
+        box->addWidget(video, 1);
+        box->addLayout(transport);
+        box->addLayout(rangeRow);
+        box->addLayout(cropRow);
+        box->addWidget(infoLbl_);
+        box->addLayout(nameRow);
+        box->addLayout(makeRow);
+        box->addWidget(progress_);
+        box->addWidget(statusLbl_);
 
-        for (QPushButton *b : {playBtn_, wholeBtn_, refresh}) b->setFocusPolicy(Qt::NoFocus);
+        for (QPushButton *b : {openBtn, newestBtn_, playBtn_, wholeBtn_, wholePictureBtn_}) b->setFocusPolicy(Qt::NoFocus);
+        crop_->setFocus();
 
         scrubTimer_ = new QTimer(this);
         scrubTimer_->setSingleShot(true);
@@ -407,8 +554,14 @@ public:
             scrub(ms, true);
         };
 
-        connect(list_, &QListWidget::currentRowChanged, this, [this](int row) { selectRow(row); });
-        connect(refresh, &QPushButton::clicked, this, [this] { reload(); });
+        crop_->onChange = [this] { updateInfo(); };
+
+        connect(openBtn, &QPushButton::clicked, this, [this] { chooseClip(); });
+        connect(newestBtn_, &QPushButton::clicked, this, [this] { openClip(newestClip()); });
+        connect(wholePictureBtn_, &QPushButton::clicked, this, [this] {
+            crop_->reset();
+            updateInfo();
+        });
         connect(playBtn_, &QPushButton::clicked, this, [this] { togglePlay(); });
         connect(player_, &QMediaPlayer::positionChanged, this, [this](qint64 pos) {
             timeline_->setPosition(pos);
@@ -440,6 +593,7 @@ public:
             connect(s, &QShortcut::activated, this, fn);
             return s;
         };
+        key(QKeySequence::Open, [this] { chooseClip(); });
         key(Qt::Key_Space, [this] { togglePlay(); });
         key(Qt::Key_Left, [this] { seekBy(-5000); });
         key(Qt::Key_Right, [this] { seekBy(5000); });
@@ -447,113 +601,86 @@ public:
         key(Qt::SHIFT | Qt::Key_Right, [this] { seekBy(1000); });
 
         watcher_ = new QFileSystemWatcher(clipDirs(), this);
-        reloadTimer_ = new QTimer(this);
-        reloadTimer_->setSingleShot(true);
-        reloadTimer_->setInterval(2000);
-        connect(reloadTimer_, &QTimer::timeout, this, [this] { if (!ff_) reload(); });
-        connect(watcher_, &QFileSystemWatcher::directoryChanged, reloadTimer_, qOverload<>(&QTimer::start));
+        newestTimer_ = new QTimer(this);
+        newestTimer_->setSingleShot(true);
+        newestTimer_->setInterval(2000);
+        connect(newestTimer_, &QTimer::timeout, this, [this] { checkNewest(); });
+        connect(watcher_, &QFileSystemWatcher::directoryChanged, newestTimer_, qOverload<>(&QTimer::start));
 
-        reload();
+        makeBtn_->setEnabled(false);
+        checkNewest();
     }
 
 private:
-    void reload() {
-        const QString keep = current_.path;
-        const QList<Clip> clips = findClips();
-        QStringList paths;
-        for (const Clip &c : clips) paths << c.path;
-        if (paths == shownPaths_) return;
-        shownPaths_ = paths;
-        clips_ = clips;
-        gen_++;
-        thumbQueue_.clear();
-        QSignalBlocker block(list_);
-        list_->clear();
-        QPixmap blank(160, 90);
-        blank.fill(Qt::darkGray);
-        for (int i = 0; i < clips_.size(); i++) {
-            auto *it = new QListWidgetItem(QIcon(blank), itemText(clips_[i]));
-            it->setToolTip(clips_[i].path);
-            list_->addItem(it);
-            thumbQueue_ << i;
-        }
-        const int kept = paths.indexOf(keep);
-        if (kept >= 0) list_->setCurrentRow(kept);
-        block.unblock();
-        if (kept < 0 && !clips_.isEmpty()) list_->setCurrentRow(0);
-        if (clips_.isEmpty()) statusLbl_->setText("No clips found in " + clipDirs().join(", "));
-        nextThumb();
+    void checkNewest() {
+        const Clip newest = newestClip();
+        if (current_.path.isEmpty()) openClip(newest);
+        newestBtn_->setVisible(!newest.path.isEmpty() && newest.path != current_.path);
+        if (current_.path.isEmpty()) statusLbl_->setText("No clips found in " + clipDirs().join(", "));
     }
 
-    QString itemText(const Clip &c) const {
-        QString t = whenText(c.time) + "\n" + sizeText(c.size);
-        const auto d = durations_.constFind(c.path + c.time.toString(Qt::ISODate));
-        if (d != durations_.cend()) t += ", " + fmtTime(*d);
-        return t;
+    void chooseClip() {
+        if (ff_) return;
+        const QString dir = current_.path.isEmpty() ? clipDirs().first() : QFileInfo(current_.path).path();
+        const QString path = QFileDialog::getOpenFileName(this, "Open a video", dir, "Videos (" + kVideoGlobs.join(' ') + ")");
+        if (!path.isEmpty()) openClip(clipAt(QFileInfo(path)));
     }
 
-    void nextThumb() {
-        if (thumbQueue_.isEmpty()) return;
-        const int i = thumbQueue_.takeFirst();
-        const int gen = gen_;
-        const Clip c = clips_[i];
-        const QString key = c.path + c.time.toString(Qt::ISODate);
-        const QString thumb = cacheDir_ + "/" + QCryptographicHash::hash(key.toUtf8(), QCryptographicHash::Sha1).toHex() + ".jpg";
-        auto finishThumb = [this, i, gen, thumb] {
-            if (gen != gen_) return;
-            if (QFile::exists(thumb)) list_->item(i)->setIcon(QIcon(thumb));
-            nextThumb();
-        };
-        auto makeThumb = [this, c, thumb, gen, finishThumb] {
-            if (gen != gen_) return;
-            if (QFile::exists(thumb)) { finishThumb(); return; }
-            auto *p = new QProcess(this);
-            connect(p, &QProcess::finished, this, [p, finishThumb] { p->deleteLater(); finishThumb(); });
-            p->start("ffmpeg", {"-nostdin", "-v", "error", "-sseof", "-3", "-i", c.path, "-frames:v", "1",
-                                "-vf", "scale=320:-2", "-q:v", "4", "-y", thumb});
-        };
-        if (durations_.contains(key)) { makeThumb(); return; }
-        auto *p = new QProcess(this);
-        connect(p, &QProcess::finished, this, [this, p, i, gen, key, makeThumb] {
-            p->deleteLater();
-            if (gen != gen_) return;
-            const Probe pr = parseProbe(p->readAllStandardOutput());
-            if (pr.durationMs > 0) {
-                durations_[key] = pr.durationMs;
-                list_->item(i)->setText(itemText(clips_[i]));
-            }
-            makeThumb();
-        });
-        p->start("ffprobe", probeArgs(c.path));
-    }
-
-    void selectRow(int row) {
-        if (row < 0 || row >= clips_.size() || ff_) return;
-        current_ = clips_[row];
-        probe_ = probe(current_.path);
+    void openClip(const Clip &clip) {
+        if (ff_ || clip.path.isEmpty()) return;
+        current_ = clip;
+        probe_ = probe(clip.path);
+        const bool readable = probe_.durationMs > 0 && probe_.width > 0;
+        if (!readable) probe_ = {};
+        clipLbl_->setText(QString("%1 (%2, %3)").arg(QFileInfo(clip.path).fileName(), whenText(clip.time), sizeText(clip.size)));
+        clipLbl_->setToolTip(clip.path);
+        newestBtn_->setVisible(newestClip().path != clip.path);
         statusLbl_->clear();
         nameEdit_->clear();
-        if (probe_.durationMs <= 0) {
-            infoLbl_->setText("Could not read this clip.");
-            makeBtn_->setEnabled(false);
-            return;
-        }
-        durations_[current_.path + current_.time.toString(Qt::ISODate)] = probe_.durationMs;
-        list_->item(row)->setText(itemText(current_));
         out_ = probe_.durationMs;
         in_ = out_ > kHighMaxMs ? out_ - kHighMaxMs : 0;
         defaultTrim_ = in_ > 0;
         micBox_->setVisible(probe_.audioTracks >= 2);
+        crop_->setPicture({probe_.width, probe_.height});
         timeline_->setDuration(probe_.durationMs);
         timeline_->setPosition(in_);
+        timeLbl_->setText(fmtTime(in_) + " / " + fmtTime(probe_.durationMs));
         pendingSeek_ = in_;
-        player_->setSource(QUrl::fromLocalFile(current_.path));
+        player_->setSource(readable ? QUrl::fromLocalFile(clip.path) : QUrl());
         updateInfo();
-        if (!selftestDir_.isEmpty() && !selftestStarted_) {
+        if (!readable) infoLbl_->setText("Could not read this video.");
+        if (readable && !selftestDir_.isEmpty() && !selftestStarted_) {
             selftestStarted_ = true;
             audio_->setMuted(true);
             QTimer::singleShot(1500, this, [this] { selftestDrag(true); });
         }
+    }
+
+    static void sendDrag(QWidget *w, QPointF from, QPointF by) {
+        auto send = [w](QEvent::Type type, QPointF pos, Qt::MouseButtons buttons) {
+            QMouseEvent e(type, pos, w->mapToGlobal(pos), Qt::LeftButton, buttons, Qt::NoModifier);
+            QCoreApplication::sendEvent(w, &e);
+        };
+        send(QEvent::MouseButtonPress, from, Qt::LeftButton);
+        send(QEvent::MouseMove, from + by, Qt::LeftButton);
+        send(QEvent::MouseButtonRelease, from + by, Qt::NoButton);
+    }
+
+    QString cropText() const {
+        const QRect c = crop_->crop();
+        return QString("%1x%2-%3-%4").arg(c.width()).arg(c.height()).arg(c.x()).arg(c.y());
+    }
+
+    void selftestCrop() {
+        QTextStream out(stdout);
+        const QRectF f = crop_->frame();
+        out << "crop " << cropText();
+        sendDrag(crop_, QPointF(f.left() + 3, f.center().y()), QPointF(f.width() / 4, 0));
+        out << ", left edge dragged " << cropText();
+        sendDrag(crop_, f.bottomRight() - QPointF(3, 3), QPointF(-f.width() / 8, -f.height() / 5));
+        out << ", bottom right corner dragged " << cropText();
+        sendDrag(crop_, crop_->frame().center(), QPointF(-f.width() / 10, f.height() / 20));
+        out << ", moved " << cropText() << "\n";
     }
 
     void selftestDrag(bool start) {
@@ -562,14 +689,7 @@ private:
             const bool wasPlaying = player_->playbackState() == QMediaPlayer::PlayingState;
             const qint64 before = start ? in_ : out_;
             const QPointF at(timeline_->handleX(start), timeline_->height() / 2.0);
-            const QPointF to = at + QPointF(start ? 60 : -40, 0);
-            auto send = [this](QEvent::Type type, QPointF pos, Qt::MouseButtons buttons) {
-                QMouseEvent e(type, pos, timeline_->mapToGlobal(pos), Qt::LeftButton, buttons, Qt::NoModifier);
-                QCoreApplication::sendEvent(timeline_, &e);
-            };
-            send(QEvent::MouseButtonPress, at, Qt::LeftButton);
-            send(QEvent::MouseMove, to, Qt::LeftButton);
-            send(QEvent::MouseButtonRelease, to, Qt::NoButton);
+            sendDrag(timeline_, at, QPointF(start ? 60 : -40, 0));
             QTimer::singleShot(300, this, [this, start, before, wasPlaying] {
                 QTextStream(stdout) << (start ? "start" : "end") << " handle " << fmtTime(before, true) << " -> "
                                     << fmtTime(start ? in_ : out_, true) << ", playing before " << wasPlaying
@@ -579,6 +699,7 @@ private:
                     selftestDrag(false);
                     return;
                 }
+                selftestCrop();
                 in_ = std::max<qint64>(0, probe_.durationMs - 5000);
                 out_ = probe_.durationMs;
                 defaultTrim_ = false;
@@ -607,7 +728,8 @@ private:
 
     QString defaultName() const {
         return QString("clip-%1-%2-to-%3")
-            .arg(kEnglish.toString(current_.time, "d-MMM-HH-mm").toLower(), fileTag(in_), fileTag(out_));
+            .arg(kEnglish.toString(current_.time, "d-MMM-HH-mm").toLower(), fileTag(in_), fileTag(out_))
+            + (crop_->cropped() ? "-crop-" + cropText() : QString());
     }
 
     QString chosenName() const {
@@ -621,17 +743,25 @@ private:
     void updateInfo() {
         rangeLbl_->setText(QString("Start <b>%1</b> &nbsp; End <b>%2</b> &nbsp; Drag the handles on the timeline to trim.")
                                .arg(fmtTime(in_, true), fmtTime(out_, true)));
+        const QSize picture = crop_->picture(), crop = crop_->crop().size();
+        cropLbl_->setVisible(!picture.isEmpty());
+        cropLbl_->setText(crop_->cropped()
+            ? QString("Cropped to <b>%1x%2</b> of %3x%4 &nbsp; Drag inside the frame to move it.")
+                  .arg(crop.width()).arg(crop.height()).arg(picture.width()).arg(picture.height())
+            : QString("Picture <b>%1x%2</b> &nbsp; Drag its edges or corners to crop.").arg(picture.width()).arg(picture.height()));
+        wholePictureBtn_->setEnabled(crop_->cropped() && !ff_);
         timeline_->setRange(in_, out_);
         nameEdit_->setPlaceholderText(defaultName());
         const qint64 len = out_ - in_;
-        const int side = std::min({probe_.width, probe_.height, kShortSide});
+        const int side = std::min({crop.width(), crop.height(), kShortSide});
         QString t;
         bool ok = true;
         if (len <= 0) {
             t = "End is before start.";
             ok = false;
         } else if (len <= kHighMaxMs) {
-            t = QString("%1 selected. Signal sends it at %2p, the most it sends.").arg(fmtTime(len)).arg(side);
+            t = QString("%1 selected. Signal sends it at %2p%3.").arg(fmtTime(len)).arg(side)
+                    .arg(side == kShortSide ? ", the most it sends" : "");
             if (defaultTrim_) t += " The clip is longer than 6:00, so this is its last 6:00.";
         } else if (len <= kMaxMs) {
             t = QString("<span style='color:#d97a00'>%1 selected. Over 6:00, so Signal drops it to 480p. "
@@ -650,7 +780,11 @@ private:
         partPath_ = outPath_ + ".part";
         nvenc_ = nvenc;
 
-        QString graph = QString("[0:v:0]scale=w='if(gt(iw,ih),-2,min(iw,%1))':h='if(gt(iw,ih),min(ih,%1),-2)'"
+        const QRect c = crop_->crop();
+        const QString crop = crop_->cropped()
+            ? QString("crop=%1:%2:%3:%4,").arg(c.width() & ~1).arg(c.height() & ~1).arg(c.x()).arg(c.y())
+            : QString();
+        QString graph = "[0:v:0]" + crop + QString("scale=w='if(gt(iw,ih),-2,min(iw,%1))':h='if(gt(iw,ih),min(ih,%1),-2)'"
                                 ":flags=lanczos:out_range=tv,format=yuv420p[v]").arg(kShortSide);
         QStringList maps{"-map", "[v]"};
         if (probe_.audioTracks >= 2 && micBox_->isChecked()) {
@@ -732,8 +866,7 @@ private:
     void setBusy(bool busy) {
         progress_->setVisible(busy);
         progress_->setValue(0);
-        list_->setEnabled(!busy);
-        for (QWidget *w : std::initializer_list<QWidget *>{timeline_, wholeBtn_, micBox_, nameEdit_}) w->setEnabled(!busy);
+        for (QWidget *w : std::initializer_list<QWidget *>{clipRow_, crop_, timeline_, wholeBtn_, micBox_, nameEdit_}) w->setEnabled(!busy);
         makeBtn_->setText(busy ? "Cancel" : "Make for Signal");
         makeBtn_->setIcon(QIcon::fromTheme(busy ? "process-stop" : "document-send"));
         updateInfo();
@@ -750,30 +883,25 @@ private:
         });
     }
 
-    QListWidget *list_;
+    QWidget *clipRow_;
+    CropFrame *crop_;
     Timeline *timeline_;
-    QVideoWidget *video_;
     QAudioOutput *audio_;
     QMediaPlayer *player_;
-    QPushButton *playBtn_, *wholeBtn_, *makeBtn_;
-    QLabel *timeLbl_, *rangeLbl_, *infoLbl_, *statusLbl_;
+    QPushButton *newestBtn_, *playBtn_, *wholeBtn_, *wholePictureBtn_, *makeBtn_;
+    QLabel *clipLbl_, *timeLbl_, *rangeLbl_, *cropLbl_, *infoLbl_, *statusLbl_;
     QLineEdit *nameEdit_;
     QCheckBox *micBox_;
     QProgressBar *progress_;
     QFileSystemWatcher *watcher_;
-    QTimer *reloadTimer_, *scrubTimer_;
+    QTimer *newestTimer_, *scrubTimer_;
     QProcess *ff_ = nullptr;
 
-    QList<Clip> clips_;
-    QStringList shownPaths_;
-    QHash<QString, qint64> durations_;
-    QList<int> thumbQueue_;
-    int gen_ = 0;
     Clip current_;
     Probe probe_;
     qint64 in_ = 0, out_ = 0, pendingSeek_ = -1, scrubTo_ = -1;
     bool defaultTrim_ = false, nvenc_ = true, cancelled_ = false, selftestStarted_ = false;
-    QString outDir_, cacheDir_, outPath_, partPath_, selftestDir_;
+    QString outDir_, outPath_, partPath_, selftestDir_;
 };
 
 }  // namespace
