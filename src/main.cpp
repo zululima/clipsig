@@ -531,7 +531,7 @@ public:
         shapeBox_ = new QComboBox;
         shapeBox_->setToolTip("Crop to an aspect ratio and keep it while dragging");
         shapeBox_->addItem("Any shape", QSize());
-        for (const QSize s : {QSize(16, 9), QSize(9, 16), QSize(1, 1), QSize(4, 5), QSize(4, 3), QSize(21, 9)})
+        for (const QSize s : {QSize(16, 9), QSize(4, 3), QSize(1, 1)})
             shapeBox_->addItem(QString("%1:%2").arg(s.width()).arg(s.height()), s);
         // As Slippi's Dolphin offers it: "Force 73:60 (Melee)".
         shapeBox_->addItem("Melee (73:60)", QSize(73, 60));
